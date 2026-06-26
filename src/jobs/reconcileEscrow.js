@@ -24,7 +24,7 @@
 const logger = require('../logger');
 const db = require('../db/knex');
 const { readFundedAmount } = require('../services/escrowRead');
-const { escrowReconciliationMismatches } = require('../metrics');
+const { escrowReconciliationMismatches, escrowReconciliationDriftPerRun, escrowReconciliationAlertBreachesTotal } = require('../metrics');
 const JobQueue = require('../workers/jobQueue');
 const BackgroundWorker = require('../workers/worker');
 
@@ -197,6 +197,13 @@ async function persistReconciliationSummary(summary, dbClient = db) {
 /**
  * Perform nightly escrow reconciliation for all reconcilable invoices.
  *
+ * After persisting the summary, sets the `escrow_reconciliation_drift_per_run`
+ * Gauge to the mismatch count for this run. When the mismatch count exceeds the
+ * `RECONCILIATION_ALERT_THRESHOLD` environment variable (default `0`), the
+ * `escrow_reconciliation_alert_threshold_breaches_total` Counter is incremented
+ * and a structured `logger.error` alert is emitted containing only run-level
+ * aggregates — no raw on-chain or per-invoice values.
+ *
  * @param {object} [options={}]
  * @param {import('knex').Knex} [options.dbClient] - Knex instance (tests).
  * @param {number} [options.pageSize] - DB page size (tests / tuning).
@@ -233,6 +240,27 @@ async function performReconciliation(options = {}) {
   );
 
   await persistReconciliationSummary(summary, dbClient);
+
+  // --- Drift alerting (Issue #264) ---
+  const rawThreshold = Number(process.env.RECONCILIATION_ALERT_THRESHOLD ?? 0);
+  const alertThreshold = Number.isFinite(rawThreshold) && rawThreshold >= 0 ? rawThreshold : 0;
+
+  escrowReconciliationDriftPerRun.set(summary.mismatches);
+
+  if (summary.mismatches > alertThreshold) {
+    escrowReconciliationAlertBreachesTotal.inc();
+    logger.error(
+      {
+        mismatches: summary.mismatches,
+        threshold: alertThreshold,
+        reconciledAt: summary.reconciledAt,
+        total: summary.total,
+        matches: summary.matches,
+        errors: summary.errors,
+      },
+      'Reconciliation drift threshold breached',
+    );
+  }
 
   return summary;
 }

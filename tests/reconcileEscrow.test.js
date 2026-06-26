@@ -437,3 +437,159 @@ describe('readFundedAmount', () => {
     await expect(readFundedAmount('   ')).rejects.toMatchObject({ code: 'INVALID_INVOICE_ID' });
   });
 });
+
+// ---- Drift alerting (Issue #264) ----------------------------------------
+
+describe('performReconciliation — drift alerting', () => {
+  const { escrowReconciliationDriftPerRun, escrowReconciliationAlertBreachesTotal } = require('../src/metrics');
+
+  beforeEach(() => {
+    // Reset drift metrics between tests.
+    if (typeof escrowReconciliationDriftPerRun.reset === 'function') {
+      escrowReconciliationDriftPerRun.reset();
+    }
+    if (typeof escrowReconciliationAlertBreachesTotal.reset === 'function') {
+      escrowReconciliationAlertBreachesTotal.reset();
+    }
+    delete process.env.RECONCILIATION_ALERT_THRESHOLD;
+  });
+
+  afterEach(() => {
+    delete process.env.RECONCILIATION_ALERT_THRESHOLD;
+  });
+
+  /** Helper: read a gauge/counter value from the shared registry. */
+  async function metricValue(name) {
+    const metrics = await registry.getMetricsAsJSON();
+    const m = metrics.find((x) => x.name === name);
+    return m && m.values.length ? m.values[0].value : 0;
+  }
+
+  it('6.1 — sets the drift gauge to 0 when there are no mismatches', async () => {
+    dbState.selectResults = [[{ id: 'inv_1', fundedTotal: 1000 }]];
+    await performReconciliation({
+      dbClient: mockDb,
+      escrowAdapter: adapterFor({ inv_1: 1000 }),
+    });
+    expect(await metricValue('escrow_reconciliation_drift_per_run')).toBe(0);
+  });
+
+  it('6.2 — sets the drift gauge to N when there are N mismatches', async () => {
+    dbState.selectResults = [[
+      { id: 'inv_1', fundedTotal: 1000 },
+      { id: 'inv_2', fundedTotal: 2000 },
+      { id: 'inv_3', fundedTotal: 3000 },
+    ]];
+    await performReconciliation({
+      dbClient: mockDb,
+      escrowAdapter: adapterFor({ inv_1: 999, inv_2: 1999, inv_3: 3000 }),
+    });
+    expect(await metricValue('escrow_reconciliation_drift_per_run')).toBe(2);
+  });
+
+  it('6.3 — does NOT emit logger.error when mismatches === threshold (boundary)', async () => {
+    process.env.RECONCILIATION_ALERT_THRESHOLD = '1';
+    dbState.selectResults = [[{ id: 'inv_1', fundedTotal: 1000 }]];
+    await performReconciliation({
+      dbClient: mockDb,
+      escrowAdapter: adapterFor({ inv_1: 999 }), // 1 mismatch, threshold is 1 → no breach
+    });
+    const alertCalls = mockLogger.error.mock.calls.filter(
+      (args) => args[1] === 'Reconciliation drift threshold breached',
+    );
+    expect(alertCalls).toHaveLength(0);
+  });
+
+  it('6.4 — calls logger.error with correct structured fields when mismatches > threshold', async () => {
+    process.env.RECONCILIATION_ALERT_THRESHOLD = '0';
+    dbState.selectResults = [[{ id: 'inv_1', fundedTotal: 1000 }]];
+    await performReconciliation({
+      dbClient: mockDb,
+      escrowAdapter: adapterFor({ inv_1: 999 }), // 1 mismatch > threshold 0
+    });
+    const alertCalls = mockLogger.error.mock.calls.filter(
+      (args) => args[1] === 'Reconciliation drift threshold breached',
+    );
+    expect(alertCalls).toHaveLength(1);
+    const [meta] = alertCalls[0];
+    expect(meta).toMatchObject({
+      mismatches: 1,
+      threshold: 0,
+      total: expect.any(Number),
+      matches: expect.any(Number),
+      errors: expect.any(Number),
+      reconciledAt: expect.any(String),
+    });
+    // Must NOT contain per-invoice fields
+    expect(meta).not.toHaveProperty('invoiceId');
+    expect(meta).not.toHaveProperty('onChainAmount');
+  });
+
+  it('6.5 — increments the breach counter exactly once when mismatches exceed threshold', async () => {
+    process.env.RECONCILIATION_ALERT_THRESHOLD = '0';
+    const before = await metricValue('escrow_reconciliation_alert_threshold_breaches_total');
+    dbState.selectResults = [[{ id: 'inv_1', fundedTotal: 1000 }]];
+    await performReconciliation({
+      dbClient: mockDb,
+      escrowAdapter: adapterFor({ inv_1: 999 }),
+    });
+    const after = await metricValue('escrow_reconciliation_alert_threshold_breaches_total');
+    expect(after - before).toBe(1);
+  });
+
+  it('6.6 — does NOT increment the breach counter when mismatches <= threshold', async () => {
+    process.env.RECONCILIATION_ALERT_THRESHOLD = '5';
+    const before = await metricValue('escrow_reconciliation_alert_threshold_breaches_total');
+    dbState.selectResults = [[{ id: 'inv_1', fundedTotal: 1000 }]];
+    await performReconciliation({
+      dbClient: mockDb,
+      escrowAdapter: adapterFor({ inv_1: 999 }), // 1 mismatch <= threshold 5
+    });
+    const after = await metricValue('escrow_reconciliation_alert_threshold_breaches_total');
+    expect(after - before).toBe(0);
+  });
+
+  it('6.7 — respects custom threshold: 5 mismatches at threshold=5 → no alert; 6 mismatches → alert', async () => {
+    // Case A: exactly at threshold — no breach
+    process.env.RECONCILIATION_ALERT_THRESHOLD = '5';
+    dbState.selectResults = [[
+      { id: 'a', fundedTotal: 1 }, { id: 'b', fundedTotal: 2 },
+      { id: 'c', fundedTotal: 3 }, { id: 'd', fundedTotal: 4 },
+      { id: 'e', fundedTotal: 5 },
+    ]];
+    const adapterMismatch5 = adapterFor({ a: 0, b: 0, c: 0, d: 0, e: 0 });
+    jest.clearAllMocks();
+    await performReconciliation({ dbClient: mockDb, escrowAdapter: adapterMismatch5 });
+    let alertCalls = mockLogger.error.mock.calls.filter(
+      (args) => args[1] === 'Reconciliation drift threshold breached',
+    );
+    expect(alertCalls).toHaveLength(0);
+
+    // Case B: 6 mismatches > threshold 5 → breach
+    dbState.selectResults = [[
+      { id: 'a', fundedTotal: 1 }, { id: 'b', fundedTotal: 2 },
+      { id: 'c', fundedTotal: 3 }, { id: 'd', fundedTotal: 4 },
+      { id: 'e', fundedTotal: 5 }, { id: 'f', fundedTotal: 6 },
+    ]];
+    const adapterMismatch6 = adapterFor({ a: 0, b: 0, c: 0, d: 0, e: 0, f: 0 });
+    jest.clearAllMocks();
+    await performReconciliation({ dbClient: mockDb, escrowAdapter: adapterMismatch6 });
+    alertCalls = mockLogger.error.mock.calls.filter(
+      (args) => args[1] === 'Reconciliation drift threshold breached',
+    );
+    expect(alertCalls).toHaveLength(1);
+  });
+
+  it('6.8 — invalid env var falls back to threshold 0: 1 mismatch triggers alert', async () => {
+    process.env.RECONCILIATION_ALERT_THRESHOLD = 'abc'; // not a number → coerces to 0
+    dbState.selectResults = [[{ id: 'inv_1', fundedTotal: 1000 }]];
+    await performReconciliation({
+      dbClient: mockDb,
+      escrowAdapter: adapterFor({ inv_1: 999 }), // 1 mismatch > 0
+    });
+    const alertCalls = mockLogger.error.mock.calls.filter(
+      (args) => args[1] === 'Reconciliation drift threshold breached',
+    );
+    expect(alertCalls).toHaveLength(1);
+  });
+});

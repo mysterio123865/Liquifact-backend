@@ -46,6 +46,7 @@ const marketplaceRoutes = require('./routes/marketplace');
 const retentionRoutes = require('./routes/retention');
 const invoiceStateRoutes = require('./routes/invoiceStateRoutes');
 const adminEscrowRoutes = require('./routes/adminEscrow');
+const reconciliationRoutes = require('./routes/reconciliation');
 const v1Routes = require('./routes/v1');
 
 /**
@@ -310,6 +311,7 @@ function createApp() {
   app.use('/api/retention', retentionRoutes);
   app.use('/api/admin/audit', auditTrailRoutes);
   app.use('/api/admin/escrow', adminEscrowRoutes);
+  app.use('/api/admin/reconciliation', reconciliationRoutes);
   app.use('/v1', v1Routes);
 
   // ── 6. Prometheus metrics ────────────────────────────────────────────────

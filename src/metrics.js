@@ -15,21 +15,63 @@
 let client;
 try {
   client = require('prom-client');
-} catch (e) {
-  // Fallback shim for environments without prom-client (tests)
+} catch (_e) {
+  // Fallback shim for environments without prom-client (tests).
+  // Counter shim provides .inc() no-op; Gauge shim provides .set() and .setToCurrentTime() no-ops.
   client = {
+    /**
+     * No-op Prometheus registry shim used when prom-client is unavailable.
+     * @type {function(new: object)}
+     */
     Registry: class {
+      /** Initialises the shim registry with a plain-text content type. */
       constructor() { this.contentType = 'text/plain'; }
+      /**
+       * Returns an empty metrics string.
+       * @returns {string} Empty string.
+       */
       metrics() { return ''; }
     },
+    /**
+     * No-op replacement for prom-client collectDefaultMetrics.
+     * @returns {void}
+     */
     collectDefaultMetrics: () => { },
+    /**
+     * No-op Counter shim — provides an .inc() method that does nothing.
+     * @type {function(new: object)}
+     */
     Counter: class {
-      constructor() {}
+      /**
+       * Creates a no-op Counter shim.
+       * @param {object} _opts - Counter options (ignored).
+       */
+      constructor(_opts) {}
+      /**
+       * No-op increment.
+       * @returns {void}
+       */
       inc() {}
     },
+    /**
+     * No-op Gauge shim — provides .set() and .setToCurrentTime() methods that do nothing.
+     * @type {function(new: object)}
+     */
     Gauge: class {
-      constructor() {}
+      /**
+       * Creates a no-op Gauge shim.
+       * @param {object} _opts - Gauge options (ignored).
+       */
+      constructor(_opts) {}
+      /**
+       * No-op set.
+       * @returns {void}
+       */
       set() {}
+      /**
+       * No-op setToCurrentTime.
+       * @returns {void}
+       */
       setToCurrentTime() {}
     },
   };
@@ -113,6 +155,28 @@ const escrowIndexerLastCursorAdvanceTimestampSeconds = new client.Gauge({
 const escrowReconciliationMismatches = new client.Counter({
   name: 'escrow_reconciliation_mismatches_total',
   help: 'Total number of escrow reconciliation mismatches detected',
+  registers: [registry],
+});
+
+/**
+ * Gauge: mismatch count from the most recent reconciliation run.
+ * Set to summary.mismatches at the end of every performReconciliation() call.
+ * @type {import('prom-client').Gauge}
+ */
+const escrowReconciliationDriftPerRun = new client.Gauge({
+  name: 'escrow_reconciliation_drift_per_run',
+  help: 'Number of mismatches detected in the most recent nightly reconciliation run',
+  registers: [registry],
+});
+
+/**
+ * Counter: runs where mismatch count exceeded RECONCILIATION_ALERT_THRESHOLD.
+ * Incremented once per run that breaches the configured threshold.
+ * @type {import('prom-client').Counter}
+ */
+const escrowReconciliationAlertBreachesTotal = new client.Counter({
+  name: 'escrow_reconciliation_alert_threshold_breaches_total',
+  help: 'Total number of reconciliation runs where mismatch count exceeded the alert threshold',
   registers: [registry],
 });
 
@@ -205,5 +269,7 @@ module.exports = {
   footprintCacheMissesTotal,
   footprintCacheEvictionsTotal,
   escrowReconciliationMismatches,
+  escrowReconciliationDriftPerRun,
+  escrowReconciliationAlertBreachesTotal,
   readinessGauge,
 };

@@ -140,6 +140,47 @@ const baseDefinition = {
         },
       },
       /**
+       * A single reconciliation run summary (no per-invoice results).
+       */
+      ReconciliationRun: {
+        type: 'object',
+        required: ['id', 'total', 'matches', 'mismatches', 'errors', 'reconciledAt'],
+        properties: {
+          id:           { type: 'string', format: 'uuid' },
+          total:        { type: 'integer', minimum: 0 },
+          matches:      { type: 'integer', minimum: 0 },
+          mismatches:   { type: 'integer', minimum: 0 },
+          errors:       { type: 'integer', minimum: 0 },
+          reconciledAt: { type: 'string', format: 'date-time' },
+        },
+      },
+      /**
+       * Paginated response from GET /api/admin/reconciliation/runs.
+       */
+      ReconciliationRunsResponse: {
+        type: 'object',
+        required: ['data', 'meta', 'error'],
+        properties: {
+          data: {
+            type: 'array',
+            items: { $ref: '#/components/schemas/ReconciliationRun' },
+          },
+          meta: {
+            type: 'object',
+            required: ['page', 'limit', 'total', 'totalPages', 'timestamp', 'version'],
+            properties: {
+              page:       { type: 'integer', minimum: 1 },
+              limit:      { type: 'integer', minimum: 1, maximum: 100 },
+              total:      { type: 'integer', minimum: 0 },
+              totalPages: { type: 'integer', minimum: 0 },
+              timestamp:  { type: 'string', format: 'date-time' },
+              version:    { type: 'string' },
+            },
+          },
+          error: { nullable: true, type: 'object' },
+        },
+      },
+      /**
        * RFC 7807 problem details envelope. Returned for 4xx/5xx responses
        * from routes that flow through `problemJsonHandler`.
        *
